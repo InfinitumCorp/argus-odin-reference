@@ -10,6 +10,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 
+import warnings
+
 from argus.streaming import StreamingProcessor
 from argus.dataset import load_dataset
 from argus.edge_store import EdgeStore
@@ -18,6 +20,7 @@ from argus.query import SceneQuery
 from argus.cop import generate_cop_html
 from argus.geo import GeoAnnotator, GeoDataError, load_locked_dataset
 from argus.settings import load_settings, resolve_geo_enabled, save_settings
+from argus.secure_store import KeyMaterialError, load_master_key, write_json
 from sim.feeds import generate_coherent_scenario
 
 
@@ -26,7 +29,7 @@ def split_into_batches(observations, batch_size=5):
         yield observations[i:i + batch_size]
 
 
-def run_pipeline(raw, source, geo=None):
+def run_pipeline(raw, source, geo=None, master_key=None):
     print(f">_ARGUS™ Military Edition — {source}")
     print(f"Observations: {len(raw)}")
     processor = StreamingProcessor(geo=geo)
@@ -36,7 +39,7 @@ def run_pipeline(raw, source, geo=None):
     if geo is not None:
         count = len((picture.get("geo") or {}).get("entries", []))
         print(f"Geo-routing annotations: {count}")
-    store = EdgeStore()
+    store = EdgeStore(master_key=master_key)
     store.save_picture(picture)
     recorder = FirmamentRecorder()
     recorder.record_batch(picture)
@@ -47,7 +50,8 @@ def run_pipeline(raw, source, geo=None):
     generate_cop_html(picture, "cop.html")
     print(SceneQuery().ask("What UAS are in the picture?", picture)["answer"])
     print("Recommendations remain advisory.")
-    Path("argus_picture.json").write_text(json.dumps(picture, indent=2))
+    write_json("argus_picture.json", picture, master=master_key,
+               purpose="pictures", record_id="argus_picture")
     return picture
 
 
@@ -82,6 +86,16 @@ def main(argv=None, settings_path=None, geo_loader=None):
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 2
+    master_key = None
+    try:
+        master_key = load_master_key()
+    except KeyMaterialError as exc:
+        print(f"inf512-v1: {exc}", file=sys.stderr)
+        return 2
+    if master_key is None:
+        warnings.warn(
+            "INF512_MASTER_KEY is not set; persisted artifacts (edge_store/, "
+            "argus_picture.json) are written as plaintext.")
     geo = None
     if enabled:
         if cli is None:
@@ -92,9 +106,10 @@ def main(argv=None, settings_path=None, geo_loader=None):
             print(f"Geo-routing unavailable: {exc}", file=sys.stderr)
             return 1
     if args.dataset:
-        run_pipeline(load_dataset(args.dataset), args.dataset, geo=geo)
+        run_pipeline(load_dataset(args.dataset), args.dataset, geo=geo, master_key=master_key)
     else:
-        run_pipeline(generate_coherent_scenario(6, 4), "simulated", geo=geo)
+        run_pipeline(generate_coherent_scenario(6, 4), "simulated", geo=geo,
+                     master_key=master_key)
     return 0
 
 
